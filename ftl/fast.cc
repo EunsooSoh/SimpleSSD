@@ -48,17 +48,18 @@ FAST::FAST(ConfigReader &c, Parameter &p, PAL::PAL *l, DRAM::AbstractDRAM *d)
 
   rwGCPolicy = conf.readUint(CONFIG_FTL, FTL_FAST_RW_GC_POLICY);
 
-  if (rwGCPolicy > 1) {
-    panic("ftl: FASTRWGCPolicy는 0(FIFO) 또는 1(greedy)이어야 합니다");
+  if (rwGCPolicy > 2) {
+    panic("ftl: FASTRWGCPolicy는 0(FIFO), 1(greedy), 2(cost/space)이어야 합니다");
   }
 
   rwChip = 0;
   bufferedInReq = 0;
   useWriteBuffer = conf.readUint(CONFIG_FTL, FTL_FAST_WRITE_BUFFER) == 1;
+  useRWCompaction = conf.readUint(CONFIG_FTL, FTL_FAST_RW_COMPACTION) == 1;
 
-  // 열린 RW 로그 블록은 chip마다 최대 1개, 총 min(chip 수, RW 로그 한도)개
-  nOpenRW = MIN(param.pageCountToMaxPerf, maxRWLogs);
-  openRW.assign(nOpenRW, -1);
+  // 열린 RW 로그 슬롯은 chip 수와 RW 로그 한도 중 작은 값만큼 둔다
+  nOpenSlots = MIN(param.pageCountToMaxPerf, maxRWLogs);
+  openRW.assign(nOpenSlots, -1);
 
   // 데이터 블록 전체 + SW 로그 1개 + RW 로그 + merge용 여유 블록 2개가 필요하다
   if (param.totalPhysicalBlocks <
@@ -98,6 +99,14 @@ FAST::~FAST() {
 }
 
 bool FAST::initialize() {
+  const bool commonWarmup =
+      conf.readUint(CONFIG_FTL, FTL_FAST_COMMON_WARMUP) == 1;
+  const uint32_t runtimePolicy = rwGCPolicy;
+  const bool runtimeCompaction = useRWCompaction;
+  if (commonWarmup) {
+    rwGCPolicy = 1;
+    useRWCompaction = false;
+  }
   uint64_t nTotalLogicalPages;
   uint64_t nPagesToWarmup;
   uint64_t nPagesToInvalidate;
@@ -175,15 +184,89 @@ bool FAST::initialize() {
     }
   }
 
+  // 공통 초기화는 같은 데이터 배치와 로그 상태에서 출발하도록 한다.
+  // 버퍼/매핑/쓰기 포인터를 유지한 채 측정 구간의 정책만 복원한다.
+  rwGCPolicy = runtimePolicy;
+  useRWCompaction = runtimeCompaction;
   bSendToPAL = true;
 
   // 초기화 과정의 통계는 버린다
   resetStatValues();
 
+  if (commonWarmup) {
+    fprintf(stderr, "FAST_COMMON_WARMUP state=%016" PRIx64
+                    " free=%u rw=%zu buffered=%zu\n",
+            warmupStateHash(), nFreeBlocks, rwLogs.size(), wbuf.size());
+  }
+
   debugprint(LOG_FTL_FAST, "Mapped logical pages: %zu", mappedLanes.size());
   debugprint(LOG_FTL_FAST, "Initialization finished");
 
   return true;
+}
+
+// Canonical FNV-1a fingerprint: excludes runtime policy and reset counters.
+// Sort unordered-map keys; retain free/log/buffer order, which affects allocation.
+uint64_t FAST::warmupStateHash() {
+  uint64_t hash = UINT64_C(14695981039346656037);
+  auto mix = [&](uint64_t value) {
+    for (unsigned i = 0; i < 8; i++) {
+      hash ^= value & 0xff;
+      hash *= UINT64_C(1099511628211);
+      value >>= 8;
+    }
+  };
+  mix(param.totalPhysicalBlocks); mix(param.totalLogicalBlocks);
+  mix(param.pagesInBlock); mix(param.ioUnitInPage); mix(param.pageSize);
+  mix(param.pageCountToMaxPerf); mix(maxRWLogs); mix(useWriteBuffer);
+  mix(nFreeBlocks); mix(allocChip); mix(mappedSectors);
+  mix(sw.valid); mix(sw.pbn); mix(sw.lbn);
+  for (auto value : swNext) mix(value);
+  mix(rwLogs.size()); for (auto value : rwLogs) mix(value);
+  mix(nOpenSlots); mix(rwChip); mix(bufferedInReq);
+  for (auto value : openRW) mix((uint64_t)value);
+  mix(wbuf.size()); for (auto value : wbuf) mix(value);
+  mix(batch.beginTick); mix(batch.doneTick);
+  mix(batch.reads.size()); mix(batch.writes.size()); mix(batch.erases.size());
+  for (auto &block : freeBlocks) {
+    mix(block.getBlockIndex()); mix(block.getEraseCount());
+    mix(block.getLastAccessedTime());
+  }
+  std::vector<uint64_t> keys;
+  for (auto &entry : blocks) keys.push_back(entry.first);
+  std::sort(keys.begin(), keys.end());
+  mix(keys.size());
+  Bitset valid(param.ioUnitInPage);
+  std::vector<uint64_t> values;
+  for (auto key : keys) {
+    auto &block = blocks.at(key);
+    mix(key); mix(block.getEraseCount()); mix(block.getLastAccessedTime());
+    mix(block.getDirtyPageCount());
+    for (uint32_t lane = 0; lane < param.ioUnitInPage; lane++)
+      mix(block.getNextWritePageIndex(lane));
+    for (uint32_t page = 0; page < param.pagesInBlock; page++) {
+      block.getPageInfo(page, values, valid);
+      for (uint32_t lane = 0; lane < param.ioUnitInPage; lane++) {
+        mix(valid.test(lane)); mix(values.at(lane));
+      }
+    }
+  }
+  keys.clear();
+  for (auto &entry : dataBlockMap) keys.push_back(entry.first);
+  std::sort(keys.begin(), keys.end()); mix(keys.size());
+  for (auto key : keys) { mix(key); mix(dataBlockMap.at(key)); }
+  keys.clear();
+  for (auto &entry : rwMap) keys.push_back(entry.first);
+  std::sort(keys.begin(), keys.end()); mix(keys.size());
+  for (auto key : keys) {
+    auto &loc = rwMap.at(key);
+    mix(key); mix(loc.pbn); mix(loc.page); mix(loc.lane); mix(loc.relocated);
+  }
+  keys.clear();
+  for (auto &entry : mappedLanes) keys.push_back(entry.first);
+  std::sort(keys.begin(), keys.end()); mix(keys.size());
+  for (auto key : keys) { mix(key); mix(mappedLanes.at(key)); }
+  return hash;
 }
 
 void FAST::read(Request &req, uint64_t &tick) {
@@ -691,11 +774,20 @@ void FAST::appendSW(uint64_t lpn, uint32_t lane) {
 //  - switch : 모든 lane이 가득 차고 모두 유효하면 SW 블록이 그대로 데이터 블록이 된다
 //  - partial: SW에 쓴 부분이 모두 유효하면 남은 칸만 데이터 블록에서 복사한다
 //  - full   : 그 외에는 새 블록에 모아서 합친다
+void FAST::recordGCWait(uint64_t begin, uint32_t path) {
+  if (!bSendToPAL) return;
+  const uint64_t elapsed = batch.doneTick - begin;
+  stat.gcEvents[path]++;
+  stat.gcWaitPs[path] += elapsed;
+  stat.gcMaxWaitPs[path] = MAX(stat.gcMaxWaitPs[path], elapsed);
+}
+
 void FAST::mergeSW() {
   if (!sw.valid) {
     return;
   }
 
+  const uint64_t gcBegin = batch.doneTick;
   uint64_t lbn = sw.lbn;
   bool prefixValid = true;
   bool allFull = true;
@@ -760,6 +852,7 @@ void FAST::mergeSW() {
   }
 
   flushBatch();
+  recordGCWait(gcBegin, 0);
 }
 
 // 논리 블록 하나의 모든 최신 sector를 새 데이터 블록으로 모은다 (full merge).
@@ -812,16 +905,111 @@ void FAST::mergeLbn(uint64_t lbn) {
   stat.fullMerge++;
 }
 
+// Positive-denominator rational comparison without overflowing cross-products.
+// No reclaimable space ranks last; exact ties retain the older log/method.
+bool FAST::lowerRWCost(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+  if (b == 0) return false;
+  if (d == 0) return true;
+  bool reverse = false;
+  for (;;) {
+    if (a / b != c / d)
+      return reverse ? a / b > c / d : a / b < c / d;
+    a %= b;
+    c %= d;
+    if (a == 0 || c == 0) return reverse ? a > c : a < c;
+    std::swap(a, b);
+    std::swap(c, d);
+    reverse = !reverse;
+  }
+}
+
+// Read-only plan for one RW log. Full merge counts latest NAND sectors of every
+// affected LBN, not just sectors inside the victim. Buffer-only versions excluded.
+FAST::RWReclaimCost FAST::estimateRWCost(
+    uint32_t pbn, uint32_t requiredLane,
+    std::unordered_map<uint64_t, uint64_t> *mergeCostCache) {
+  RWReclaimCost cost = {};
+  std::vector<uint64_t> lbns;
+  std::vector<uint32_t> validPerLane(param.ioUnitInPage, 0);
+  bool alreadyRelocated = false;
+  Bitset valid(param.ioUnitInPage);
+  std::vector<uint64_t> values;
+  for (uint32_t page = 0; page < param.pagesInBlock; page++) {
+    if (!blocks.at(pbn).getPageInfo(page, values, valid)) continue;
+    for (uint32_t lane = 0; lane < param.ioUnitInPage; lane++) {
+      if (!valid.test(lane)) continue;
+      uint64_t key = values.at(lane);
+      auto loc = rwMap.find(key);
+      if (loc == rwMap.end() || loc->second.pbn != pbn ||
+          loc->second.page != page || loc->second.lane != lane)
+        panic("ftl: RW cost source mapping mismatch");
+      cost.validSectors++;
+      validPerLane.at(key % param.ioUnitInPage)++;
+      alreadyRelocated |= loc->second.relocated;
+      lbns.push_back(key / param.ioUnitInPage / param.pagesInBlock);
+    }
+  }
+  uint64_t occupiedByValid = cost.validSectors;
+  if (!useWriteBuffer && requiredLane < param.ioUnitInPage) {
+    cost.fullSpace = blocks.at(pbn).getNextWritePageIndex(requiredLane);
+    occupiedByValid = validPerLane.at(requiredLane);
+  }
+  else {
+    for (uint32_t lane = 0; lane < param.ioUnitInPage; lane++)
+      cost.fullSpace += blocks.at(pbn).getNextWritePageIndex(lane);
+  }
+  if (occupiedByValid > cost.fullSpace)
+    panic("ftl: RW valid space exceeds written space");
+  cost.compactSpace = cost.fullSpace - occupiedByValid;
+  std::sort(lbns.begin(), lbns.end());
+  lbns.erase(std::unique(lbns.begin(), lbns.end()), lbns.end());
+  for (auto lbn : lbns) {
+    uint64_t copies = 0;
+    bool cached = false;
+    if (mergeCostCache) {
+      auto found = mergeCostCache->find(lbn);
+      if (found != mergeCostCache->end()) {
+        copies = found->second;
+        cached = true;
+      }
+    }
+    if (!cached) {
+      for (uint32_t page = 0; page < param.pagesInBlock; page++) {
+        uint64_t lpn = lbn * param.pagesInBlock + page;
+        for (uint32_t lane = 0; lane < param.ioUnitInPage; lane++) {
+          uint32_t block, offset, physicalLane;
+          if (findLatest(lpn, lane, block, offset, physicalLane)) copies++;
+        }
+      }
+      if (mergeCostCache) (*mergeCostCache)[lbn] = copies;
+    }
+    cost.mergeCopies += copies;
+  }
+  // fullSpace counts previously used slots; moving consumes slots at destination.
+  // An empty victim goes directly to erase; no scratch block needed.
+  cost.compact = useRWCompaction && cost.validSectors > 0 &&
+                 !alreadyRelocated && cost.compactSpace > 0 &&
+                 (useWriteBuffer || requiredLane >= param.ioUnitInPage ||
+                  occupiedByValid < param.pagesInBlock) &&
+                 lowerRWCost(cost.validSectors, cost.compactSpace,
+                             cost.mergeCopies, cost.fullSpace);
+  return cost;
+}
+
 // RW 로그 중 비울 victim을 정책에 따라 고른다. SW 로그는 블록이 1개뿐이라
 // 고를 대상이 없으므로 이 정책은 RW 로그에만 적용된다.
 //  - 0 (FIFO): 가장 오래된 블록
 //  - 1 (greedy): 유효 sector가 가장 적은 블록. 같으면 더 오래된 블록을 고른다.
 //    유효 sector가 적을수록 merge로 옮길 sector가 적을 것이라는 기준이다.
+//  - 2 (cost/space): 각 로그의 가능한 처리 방법 중 최저 복사량/회수 공간.
+//    후보 전체를 비교하고 동률이면 오래된 로그, 방법 동률이면 full merge.
 // 쓰기 버퍼를 쓰면 지금 채우고 있는(열린) RW 로그는 후보에서 뺀다. 그래서 victim은
 // 모든 채널이 다 찬 RW 로그 중에서만 고른다.
-std::list<uint32_t>::iterator FAST::selectRWVictim() {
+std::list<uint32_t>::iterator FAST::selectRWVictim(uint32_t requiredLane) {
   auto best = rwLogs.end();
   uint32_t bestValid = 0;
+  RWReclaimCost bestCost = {};
+  std::unordered_map<uint64_t, uint64_t> mergeCostCache;
 
   for (auto iter = rwLogs.begin(); iter != rwLogs.end(); ++iter) {
     if (isOpenRW(*iter)) {
@@ -830,6 +1018,16 @@ std::list<uint32_t>::iterator FAST::selectRWVictim() {
 
     if (rwGCPolicy == 0) {
       return iter;
+    }
+
+    if (rwGCPolicy == 2) {
+      auto cost = estimateRWCost(*iter, requiredLane, &mergeCostCache);
+      if (best == rwLogs.end() ||
+          lowerRWCost(cost.copies(), cost.space(), bestCost.copies(), bestCost.space())) {
+        best = iter;
+        bestCost = cost;
+      }
+      continue;
     }
 
     uint32_t valid = blocks.at(*iter).getValidPageCountRaw();
@@ -846,7 +1044,7 @@ std::list<uint32_t>::iterator FAST::selectRWVictim() {
 #ifdef FAST_VERIFY_VICTIM
 // 정책이 고른 victim이 정책 정의와 맞는지 검사한다 (빌드 옵션 -DFAST_VERIFY_VICTIM).
 // 블록의 유효 sector 수는 Block이 아니라 rwMap에서 따로 세어 대조한다.
-void FAST::verifyRWVictim(std::list<uint32_t>::iterator sel) {
+void FAST::verifyRWVictim(std::list<uint32_t>::iterator sel, uint32_t requiredLane) {
   std::unordered_map<uint32_t, uint32_t> validByMap;
 
   for (auto &e : rwMap) {
@@ -862,9 +1060,21 @@ void FAST::verifyRWVictim(std::list<uint32_t>::iterator sel) {
 
   // 열린 RW 로그를 뺀 블록 중에서 정책 정의대로 고른 결과를 따로 구한다
   auto expect = rwLogs.end();
+  RWReclaimCost bestCost = {};
+  std::unordered_map<uint64_t, uint64_t> mergeCostCache;
 
   for (auto iter = rwLogs.begin(); iter != rwLogs.end(); ++iter) {
     if (isOpenRW(*iter)) {
+      continue;
+    }
+
+    if (rwGCPolicy == 2) {
+      auto cost = estimateRWCost(*iter, requiredLane, &mergeCostCache);
+      if (expect == rwLogs.end() ||
+          lowerRWCost(cost.copies(), cost.space(), bestCost.copies(), bestCost.space())) {
+        expect = iter;
+        bestCost = cost;
+      }
       continue;
     }
 
@@ -878,13 +1088,9 @@ void FAST::verifyRWVictim(std::list<uint32_t>::iterator sel) {
     panic("ftl: victim 후보가 없습니다");
   }
 
-  // 쓰기 버퍼 모드에서는 모든 RW 로그 블록이 다 찼을 때만 merge 해야 한다
-  if (useWriteBuffer) {
-    for (auto pbn : rwLogs) {
-      if (!isRWFull(pbn)) {
-        panic("ftl: RW 로그 블록 %u가 다 차지 않았는데 merge 했습니다", pbn);
-      }
-    }
+  // 쓰기 버퍼 모드에서는 victim이 모든 lane에서 꽉 찬 블록이어야 한다
+  if (useWriteBuffer && !isRWFull(*sel)) {
+    panic("ftl: 다 차지 않은 RW 로그 %u를 victim으로 골랐습니다", *sel);
   }
 
   if (sel != expect) {
@@ -896,19 +1102,110 @@ void FAST::verifyRWVictim(std::list<uint32_t>::iterator sel) {
 }
 #endif
 
+// 최신 sector만 새 RW 로그로 옮겨 무효 칸을 회수한다.
+// 기존 여유 블록 1개를 임시로 사용하고, 원본 erase 후 같은 로그 자리를 교체한다.
+bool FAST::tryCompactRW(std::list<uint32_t>::iterator victimIter,
+                        uint32_t requiredLane, uint32_t &replacement) {
+  const uint32_t victim = *victimIter;
+  if (!estimateRWCost(victim, requiredLane).compact) return false;
+  std::vector<uint64_t> keys;
+  std::vector<SectorLoc> sources;
+
+  // 원본의 물리 순서로 모아 복사 순서와 결과가 실행마다 같게 한다.
+  Bitset bit(param.ioUnitInPage);
+  std::vector<uint64_t> values;
+  for (uint32_t page = 0; page < param.pagesInBlock; page++) {
+    if (!blocks.at(victim).getPageInfo(page, values, bit)) {
+      continue;
+    }
+    for (uint32_t lane = 0; lane < param.ioUnitInPage; lane++) {
+      if (!bit.test(lane)) {
+        continue;
+      }
+      uint64_t key = values.at(lane);
+      auto loc = rwMap.find(key);
+      if (loc == rwMap.end() || loc->second.pbn != victim ||
+          loc->second.page != page || loc->second.lane != lane) {
+        panic("ftl: RW compaction source mapping mismatch");
+      }
+      keys.push_back(key);
+      sources.push_back(loc->second);
+    }
+  }
+
+  // 같은 호스트 요청 앞부분에서 발생한 NAND 쓰기부터 완료시킨다.
+  flushBatch();
+  replacement = getFreeBlockOnChip(victim % param.pageCountToMaxPerf);
+
+  for (size_t i = 0; i < keys.size(); i++) {
+    uint32_t lane = keys[i] % param.ioUnitInPage;
+    if (useWriteBuffer) {
+      // 채널들에 균등하게 채워 다음 버퍼 flush도 이어 쓸 수 있게 한다.
+      lane = i % param.ioUnitInPage;
+    }
+    uint32_t page = blocks.at(replacement).getNextWritePageIndex(lane);
+    if (bSendToPAL) {
+      queueOp(batch.reads, batch.readIndex, sources[i].pbn, sources[i].page,
+              sources[i].lane);
+      stat.sectorCopies++;
+    }
+    writeSector(replacement, page, keys[i], lane);
+    blocks.at(victim).invalidate(sources[i].page, sources[i].lane);
+    rwMap[keys[i]] = {replacement, page, lane, true};
+  }
+  // 새 로그의 program 완료 이후에만 원본을 erase 한다.
+  flushBatch();
+  rwLogs.erase(victimIter);
+  rwLogs.push_back(replacement);
+  eraseBlock(victim);
+  flushBatch();
+  stat.rwCompactions++;
+  stat.rwCompactionCopies += keys.size();
+  return true;
+}
+
 // 정책이 고른 RW 로그 블록을 victim으로 비운다.
+// 압축 옵션이 켜져 있으면 로그 간 이동을 먼저 평가하고, 불리하면
 // victim에 유효 sector를 가진 모든 논리 블록을 각각 full merge 한다.
 // 여러 논리 블록의 merge 요청을 하나의 batch로 모아 채널/chip 병렬성을 쓴다.
-void FAST::mergeRWVictim() {
-  auto victimIter = selectRWVictim();
+int64_t FAST::mergeRWVictim(uint32_t requiredLane) {
+  const uint64_t gcBegin = batch.doneTick;
+  auto victimIter = selectRWVictim(requiredLane);
 #ifdef FAST_VERIFY_VICTIM
-  verifyRWVictim(victimIter);
+  verifyRWVictim(victimIter, requiredLane);
 #endif
   if (victimIter == rwLogs.end()) {
     panic("ftl: RW 로그 victim 후보가 없습니다");
   }
 
   uint32_t victim = *victimIter;
+  if (rwGCPolicy == 2) {
+    auto greedy = rwLogs.end();
+    for (auto it = rwLogs.begin(); it != rwLogs.end(); ++it) {
+      if (isOpenRW(*it)) continue;
+      if (greedy == rwLogs.end() || blocks.at(*it).getValidPageCountRaw() <
+                                   blocks.at(*greedy).getValidPageCountRaw())
+        greedy = it;
+    }
+    stat.rwCostSelections++;
+    if (greedy != victimIter) stat.rwCostDifferentFromGreedy++;
+  }
+  if (useRWCompaction) {
+    uint32_t replacement;
+    if (tryCompactRW(victimIter, requiredLane, replacement)) {
+      stat.rwVictims++;
+      if (bSendToPAL) {
+        batch.doneTick +=
+            applyLatency(CPU::FTL__PAGE_MAPPING, CPU::DO_GARBAGE_COLLECTION);
+        batch.beginTick = batch.doneTick;
+      }
+      recordGCWait(gcBegin, 2);
+      return replacement;
+    }
+    if (blocks.at(victim).getValidPageCountRaw() > 0) {
+      stat.rwCompactionFallbacks++;
+    }
+  }
   std::vector<uint64_t> unique;
   std::vector<uint64_t> lpns;
   Bitset bit(param.ioUnitInPage);
@@ -949,10 +1246,12 @@ void FAST::mergeRWVictim() {
   }
 
   flushBatch();
+  recordGCWait(gcBegin, 1);
+  return -1;
 }
 
 // RW 로그에 쓴다. 해당 lane에 빈 칸이 있는 가장 오래된 블록을 쓰고, 없으면 새
-// 블록을 받는다. RW 로그가 한도만큼 있으면 가장 앞 블록을 먼저 merge 한다.
+// 블록을 받는다. RW 로그가 한도만큼 있으면 선택 정책에 따라 공간을 회수한다.
 void FAST::writeToRW(uint64_t lpn, uint32_t lane) {
   uint32_t target = 0;
   bool found = false;
@@ -967,13 +1266,18 @@ void FAST::writeToRW(uint64_t lpn, uint32_t lane) {
   }
 
   if (!found) {
+    int64_t replacement = -1;
     if (rwLogs.size() >= maxRWLogs) {
-      mergeRWVictim();
+      replacement = mergeRWVictim(lane);
     }
 
-    rwLogs.push_back(getFreeBlock());
-
-    target = rwLogs.back();
+    if (replacement >= 0) {
+      target = (uint32_t)replacement;
+    }
+    else {
+      rwLogs.push_back(getFreeBlock());
+      target = rwLogs.back();
+    }
   }
 
   uint32_t page = blocks.at(target).getNextWritePageIndex(lane);
@@ -982,7 +1286,7 @@ void FAST::writeToRW(uint64_t lpn, uint32_t lane) {
   invalidateLatest(lpn, lane);
   writeSector(target, page, key, lane);
 
-  rwMap[key] = {target, page, lane};
+  rwMap[key] = {target, page, lane, false};
 }
 
 // RW 로그로 가는 쓰기: 쓰기 버퍼를 쓰면 버퍼에 넣고, 아니면 바로 RW 로그에 쓴다
@@ -1001,7 +1305,7 @@ bool FAST::inBuffer(uint64_t key) {
   return wbufIndex.count(key) > 0;
 }
 
-// 열린 RW 로그 블록(버퍼 flush가 쓰는 중인 블록)인지 확인한다
+// 지금 어떤 슬롯에서 채우고 있는 RW 로그인지 확인한다
 bool FAST::isOpenRW(uint32_t pbn) {
   for (auto iter : openRW) {
     if (iter == (int64_t)pbn) {
@@ -1071,60 +1375,35 @@ void FAST::dropFromBuffer(uint64_t key) {
   wbufIndex.erase(key);
 }
 
-// flush가 쓸 열린 RW 로그 블록을 돌려준다. chip이 정해 둔 블록이 없거나 다 찼으면
-//  1. 다 찬 블록은 닫는다 (victim 후보가 된다)
-//  2. RW 로그 블록 수가 한도보다 적으면 그 chip에 새 블록을 연다
-//  3. 한도에 도달했으면 merge하지 않고, 빈 칸이 남은 다른 열린 RW 로그 블록에 쓴다
-//  4. 모든 RW 로그 블록이 다 찼을 때만 victim을 merge/erase 하고 새 블록을 연다
-// 그래서 merge 시점에는 모든 RW 로그 블록이 닫혀 있고, 정책(FIFO/greedy)이 그중에서
-// victim을 고를 수 있다.
-uint32_t FAST::ensureOpenRW(uint32_t chip) {
-  int64_t cur = openRW.at(chip);
+// 슬롯의 열린 RW 로그를 돌려준다. 없거나 모든 lane이 다 찼으면 닫고 새 블록을
+// 연다. 이때 RW 로그가 한도만큼 있으면 다 찬 RW 로그 중 victim을 merge/erase 한다.
+uint32_t FAST::ensureOpenRW(uint32_t slot) {
+  int64_t cur = openRW.at(slot);
 
   if (cur >= 0 && !isRWFull((uint32_t)cur)) {
     return (uint32_t)cur;
   }
 
-  openRW.at(chip) = -1;
+  // 다 찬 블록은 닫아서 victim 후보가 되게 한다
+  openRW.at(slot) = -1;
 
-  if (rwLogs.size() < maxRWLogs) {
-    uint32_t pbn = getFreeBlockOnChip(chip % param.pageCountToMaxPerf);
-
-    rwLogs.push_back(pbn);
-    openRW.at(chip) = (int64_t)pbn;
-
-    return pbn;
+  if (rwLogs.size() >= maxRWLogs) {
+    int64_t replacement = mergeRWVictim();
+    if (replacement >= 0) {
+      openRW.at(slot) = replacement;
+      return (uint32_t)replacement;
+    }
   }
 
-  // 다른 chip의 열린 RW 로그 블록 중 빈 칸이 남은 것을 chip 순서대로 찾는다.
-  // 그 사이에 만난 다 찬 블록도 닫는다.
-  for (uint32_t k = 1; k < nOpenRW; k++) {
-    uint32_t other = (chip + k) % nOpenRW;
-    int64_t pbn = openRW.at(other);
-
-    if (pbn < 0) {
-      continue;
-    }
-
-    if (!isRWFull((uint32_t)pbn)) {
-      return (uint32_t)pbn;
-    }
-
-    openRW.at(other) = -1;
-  }
-
-  // 모든 RW 로그 블록이 다 찼다: victim을 비우고 이 chip에 새 블록을 연다
-  mergeRWVictim();
-
-  uint32_t pbn = getFreeBlockOnChip(chip % param.pageCountToMaxPerf);
+  uint32_t pbn = getFreeBlockOnChip(slot % param.pageCountToMaxPerf);
 
   rwLogs.push_back(pbn);
-  openRW.at(chip) = (int64_t)pbn;
+  openRW.at(slot) = (int64_t)pbn;
 
   return pbn;
 }
 
-// 버퍼의 sector를 이번 차례 chip의 열린 RW 로그 블록에 쓴다. sector마다 쓰기 포인터가 가장 낮은
+// 버퍼의 sector를 지금 슬롯의 RW 로그에 쓴다. sector마다 쓰기 포인터가 가장 낮은
 // lane을 고르므로, 버퍼가 꽉 찼을 때는 같은 페이지의 모든 lane(채널)에 한 번에
 // 쓰이고 queueOp가 이를 NAND 요청 1개로 묶는다.
 void FAST::flushWriteBuffer() {
@@ -1138,15 +1417,15 @@ void FAST::flushWriteBuffer() {
   keys.swap(wbuf);
   wbufIndex.clear();
 
-  uint32_t chip = rwChip;
+  uint32_t slot = rwChip;
 
-  rwChip = (rwChip + 1) % nOpenRW;
+  rwChip = (rwChip + 1) % nOpenSlots;
 
   // 이번 flush가 만든 NAND 쓰기 요청 (같은 블록/페이지의 lane은 한 요청으로 묶인다)
   std::vector<PageOp> flushOps;
 
   for (auto key : keys) {
-    uint32_t target = ensureOpenRW(chip);
+    uint32_t target = ensureOpenRW(slot);
     auto &block = blocks.at(target);
     uint32_t physLane = 0;
     uint32_t page = param.pagesInBlock;
@@ -1163,7 +1442,7 @@ void FAST::flushWriteBuffer() {
     // NAND의 이전 버전은 버퍼에 넣을 때 이미 무효화했다
     writeSector(target, page, key, physLane);
 
-    rwMap[key] = {target, page, physLane};
+    rwMap[key] = {target, page, physLane, false};
 
     if (flushOps.empty() || flushOps.back().pbn != target ||
         flushOps.back().page != page) {
@@ -1181,8 +1460,7 @@ void FAST::flushWriteBuffer() {
     stat.bufferWriteOps += flushOps.size();
 
     // 확인용 로그: lane 비트가 모두 1이면 슈퍼페이지 1개로 모든 채널에 쓴 것이다.
-    // turn은 이번 차례 chip, chip은 실제로 쓴 블록의 chip(블록 번호 % chip 수)이다.
-    // 둘이 다르면 그 chip의 블록이 다 차서 다른 열린 RW 로그 블록에 쓴 것이다.
+    // chip은 블록 번호 % chip 수이며, 슬롯과 다르면 그 chip에 빈 블록이 없었던 것이다.
     for (auto &op : flushOps) {
       std::string lanes;
 
@@ -1191,8 +1469,8 @@ void FAST::flushWriteBuffer() {
       }
 
       debugprint(LOG_FTL_FAST,
-                 "FLUSH | turn %u | chip %u | block %u | page %u | lanes %s",
-                 chip, op.pbn % param.pageCountToMaxPerf, op.pbn, op.page,
+                 "FLUSH | slot %u | chip %u | block %u | page %u | lanes %s",
+                 slot, op.pbn % param.pageCountToMaxPerf, op.pbn, op.page,
                  lanes.c_str());
     }
   }
@@ -1529,6 +1807,38 @@ void FAST::getStatList(std::vector<Stats> &list, std::string prefix) {
   temp.desc = "NAND write requests issued by buffer flush (== flushes if each "
               "flush is one superpage)";
   list.push_back(temp);
+
+  temp.name = prefix + "fast.rw.compactions";
+  temp.desc = "RW logs reclaimed by relocating only their latest sectors";
+  list.push_back(temp);
+
+  temp.name = prefix + "fast.rw.compaction_copies";
+  temp.desc = "Sectors relocated between RW logs (included in sector_copies)";
+  list.push_back(temp);
+
+  temp.name = prefix + "fast.rw.compaction_fallbacks";
+  temp.desc = "Nonempty RW victims using full merge instead of compaction";
+  list.push_back(temp);
+
+  temp.name = prefix + "fast.rw.cost_selections";
+  temp.desc = "RW victims selected by copy cost per reclaimed space";
+  list.push_back(temp);
+  temp.name = prefix + "fast.rw.cost_different_from_greedy";
+  temp.desc = "Cost-selected victims differing from local greedy selection";
+  list.push_back(temp);
+
+  for (const auto &path : {"all", "sw", "rw_merge", "rw_compaction"}) {
+    const std::string name = prefix + "fast.gc." + path;
+    temp.name = name + ".events";
+    temp.desc = "Measured synchronous reclaim calls (excluding warmup)";
+    list.push_back(temp);
+    temp.name = name + ".wait_ps";
+    temp.desc = "Reclaim-call elapsed simulated ps, including pending NAND waits";
+    list.push_back(temp);
+    temp.name = name + ".max_wait_ps";
+    temp.desc = "Maximum single reclaim-call elapsed simulated ps";
+    list.push_back(temp);
+  }
 }
 
 void FAST::getStatValues(std::vector<double> &values) {
@@ -1564,6 +1874,20 @@ void FAST::getStatValues(std::vector<double> &values) {
   values.push_back(stat.bufferFlushes);
   values.push_back(stat.bufferAbsorbed);
   values.push_back(stat.bufferWriteOps);
+  values.push_back(stat.rwCompactions);
+  values.push_back(stat.rwCompactionCopies);
+  values.push_back(stat.rwCompactionFallbacks);
+  values.push_back(stat.rwCostSelections);
+  values.push_back(stat.rwCostDifferentFromGreedy);
+  values.push_back(stat.gcEvents[0] + stat.gcEvents[1] + stat.gcEvents[2]);
+  values.push_back(stat.gcWaitPs[0] + stat.gcWaitPs[1] + stat.gcWaitPs[2]);
+  values.push_back(MAX(stat.gcMaxWaitPs[0],
+                       MAX(stat.gcMaxWaitPs[1], stat.gcMaxWaitPs[2])));
+  for (uint32_t path = 0; path < 3; path++) {
+    values.push_back(stat.gcEvents[path]);
+    values.push_back(stat.gcWaitPs[path]);
+    values.push_back(stat.gcMaxWaitPs[path]);
+  }
 }
 
 void FAST::resetStatValues() {
